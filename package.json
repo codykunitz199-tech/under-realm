@@ -1,0 +1,13 @@
+{
+  "name": "under-realm-server",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Multiplayer server for The Under Realm: serves the game page and shares players, block changes and chests over WebSocket. Plain Node.js, no dependencies.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
