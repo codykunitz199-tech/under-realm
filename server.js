@@ -2,14 +2,16 @@
 // The Under Realm multiplayer server (Phase 1 of MULTIPLAYER_PLAN.md).
 //
 // Plain Node.js, no npm packages: it serves the game page, runs a hand-written WebSocket
-// (RFC 6455) on /ws, relays players' moves, block edits and chest contents, and saves the
+// (RFC 6455) on /ws, relays players' moves, block edits, chest contents, the mobs each
+// player's game runs and hits between players and mobs, and saves the
 // changed blocks and chests to DATA_DIR/world.json. Terrain is never sent: every browser
 // builds it from the seed. Run it with `node server.js` (see README.md).
 //
 // Settings (environment variables, or options passed to startServer):
 //   PORT (8080), HOST (0.0.0.0), DATA_DIR (server/data), MAX_PLAYERS (20),
 //   GAME_HTML (the game page to serve; default: newest dist/The_Under_Realm_*.html),
-//   WORLD_SEED (only used when the world file is first created; default 0).
+//   WORLD_SEED (only used when the world file is first created; default 0),
+//   PVP (players can hit each other; default on), TEST_KIT (the @)!@ test kit works; default off).
 
 const http = require('http');
 const crypto = require('crypto');
@@ -204,6 +206,100 @@ function findNewestGameHtml(dir) {
 }
 
 // Token bucket: `rate` actions a second, bursts up to `rate`.
+// ---------------------------------------------------------------------------------------
+// Shared mobs and combat (10.0.117). Each player's game runs the mobs it spawned and sends
+// them out ('mobs'); the server only checks messages and passes them on. A hit on someone
+// else's mob goes to the game that runs it ('mobhit'); a hit on a player goes to that
+// player's game ('hit'), which applies it with its own armor. PvP can be switched off.
+// ---------------------------------------------------------------------------------------
+
+const MOB_TYPES = new Set(['cow', 'zombie', 'skeleton', 'drowned_sailor', 'tide_warden']);
+const MOB_STATE_PATTERN = /^[a-z_]{1,16}$/;
+const ZOMBIE_ARMOR_TIERS = new Set(['iron', 'diamond', 'topaz', 'viridion']);
+const SPAWN_LAYERS = new Set(['stone', 'deepslate', 'gloomstone']);
+const HIT_SOURCES = new Set(['player', 'zombie', 'skeleton', 'magic']);
+const MAX_MOBS_PER_MESSAGE = 48;
+const MAX_HIT_DAMAGE = 50;
+const MOB_MESSAGES_PER_SECOND = 8;
+const HITS_PER_SECOND = 20;
+const ARROWS_PER_SECOND = 6;
+
+const isMovePos = (x, y, z) => isFiniteNumber(x) && isFiniteNumber(y) && isFiniteNumber(z) &&
+    x >= MOVE_MIN_XZ && x <= MOVE_MAX_XZ && z >= MOVE_MIN_XZ && z <= MOVE_MAX_XZ && y >= MOVE_MIN_Y && y <= MOVE_MAX_Y;
+const inRange = (v, min, max) => isFiniteNumber(v) && v >= min && v <= max;
+
+// One mob as its game describes it: { i, k (type), x, y, z, r (facing), h, m (health, max),
+// s (state), f (flags), sp (how it was spawned: size, name, armor...) }. Null if invalid.
+function sanitizeMob(m) {
+    if (!isPlainObject(m) || !isIntIn(m.i, 1, 2147483647) || !MOB_TYPES.has(m.k)) return null;
+    if (!isMovePos(m.x, m.y, m.z) || !isFiniteNumber(m.r) || !inRange(m.h, 0, 10000) || !inRange(m.m, 0.1, 10000)) return null;
+    const mob = {
+        i: m.i, k: m.k, x: roundTo(m.x, 100), y: roundTo(m.y, 100), z: roundTo(m.z, 100), r: roundTo(m.r % (Math.PI * 2), 1000),
+        h: roundTo(m.h, 100), m: roundTo(m.m, 100),
+        s: typeof m.s === 'string' && MOB_STATE_PATTERN.test(m.s) ? m.s : 'idle',
+        f: isIntIn(m.f, 0, 15) ? m.f : 0
+    };
+    if (isPlainObject(m.sp)) {
+        const sp = {}, src = m.sp;
+        if (inRange(src.sc, 0.2, 5)) sp.sc = src.sc;
+        if (inRange(src.rd, 0.1, 3)) sp.rd = src.rd;
+        if (inRange(src.ht, 0.2, 6)) sp.ht = src.ht;
+        if (inRange(src.ad, 0, MAX_HIT_DAMAGE)) sp.ad = src.ad;
+        if (src.b === true) sp.b = true;
+        if (typeof src.n === 'string') { const n = src.n.replace(/[^A-Za-z0-9 '\-]/g, '').slice(0, 32); if (n) sp.n = n; }
+        if (isIntIn(src.tn, 0, 0xffffff)) sp.tn = src.tn;
+        if (SPAWN_LAYERS.has(src.sl)) sp.sl = src.sl;
+        if (isPlainObject(src.ap)) {
+            const ap = {};
+            for (const slot of ['helmet', 'chestplate', 'leggings', 'boots']) ap[slot] = ZOMBIE_ARMOR_TIERS.has(src.ap[slot]) ? src.ap[slot] : null;
+            sp.ap = ap;
+        }
+        mob.sp = sp;
+    }
+    return mob;
+}
+
+// A 'mobs' message: { list: [mob...], gone: [i...], dead: [[i, killerPlayerId]...] }.
+function sanitizeMobsMessage(msg) {
+    if (!isPlainObject(msg)) return null;
+    const list = Array.isArray(msg.list) ? msg.list.slice(0, MAX_MOBS_PER_MESSAGE).map(sanitizeMob).filter(Boolean) : [];
+    const gone = Array.isArray(msg.gone) ? msg.gone.slice(0, 64).filter(i => isIntIn(i, 1, 2147483647)) : [];
+    const dead = Array.isArray(msg.dead) ? msg.dead.slice(0, 16).filter(d => Array.isArray(d) && isIntIn(d[0], 1, 2147483647) && isIntIn(d[1], 0, 2147483647)).map(d => [d[0], d[1]]) : [];
+    if (!list.length && !gone.length && !dead.length) return null;
+    return { list, gone, dead };
+}
+
+// A hit on a player: { to, d (damage before their armor), src, x, z (where it came from), mg (magic) }.
+function sanitizeHit(msg) {
+    if (!isPlainObject(msg) || !isIntIn(msg.to, 1, 2147483647) || !inRange(msg.d, 0, MAX_HIT_DAMAGE) || !HIT_SOURCES.has(msg.src)) return null;
+    if (!isFiniteNumber(msg.x) || !isFiniteNumber(msg.z)) return null;
+    return { to: msg.to, d: roundTo(msg.d, 100), src: msg.src, x: roundTo(msg.x, 100), z: roundTo(msg.z, 100), mg: msg.mg === true };
+}
+
+// A hit on another player's mob: { to (who runs it), i (its number), d, x, z, mg, kb (knockback) }.
+function sanitizeMobHit(msg) {
+    if (!isPlainObject(msg) || !isIntIn(msg.to, 1, 2147483647) || !isIntIn(msg.i, 1, 2147483647) || !inRange(msg.d, 0, MAX_HIT_DAMAGE)) return null;
+    if (!isFiniteNumber(msg.x) || !isFiniteNumber(msg.z)) return null;
+    return { to: msg.to, i: msg.i, d: roundTo(msg.d, 100), x: roundTo(msg.x, 100), z: roundTo(msg.z, 100), mg: msg.mg === true, kb: inRange(msg.kb, 0, 10) ? msg.kb : 3.25 };
+}
+
+// An arrow a skeleton shot, so everyone sees it fly: { x, y, z, vx, vy, vz }.
+function sanitizeArrow(msg) {
+    if (!isPlainObject(msg) || !isMovePos(msg.x, msg.y, msg.z)) return null;
+    if (![msg.vx, msg.vy, msg.vz].every(v => inRange(v, -60, 60))) return null;
+    const r = v => roundTo(v, 100);
+    return { x: r(msg.x), y: r(msg.y), z: r(msg.z), vx: r(msg.vx), vy: r(msg.vy), vz: r(msg.vz) };
+}
+
+// "on", "1", "true", "yes" -> true; "off", "0", "false", "no" -> false; else the fallback.
+function parseSwitch(value, fallback) {
+    if (value === true || value === false) return value;
+    const text = String(value === undefined || value === null ? '' : value).trim().toLowerCase();
+    if (['on', '1', 'true', 'yes'].includes(text)) return true;
+    if (['off', '0', 'false', 'no'].includes(text)) return false;
+    return fallback;
+}
+
 function createBucket(rate) {
     return { rate, tokens: rate, last: Date.now() };
 }
@@ -544,6 +640,8 @@ function resolveConfig(options) {
         idleTimeoutMs: options.idleTimeoutMs || DEFAULTS.idleTimeoutMs,
         helloTimeoutMs: options.helloTimeoutMs || DEFAULTS.helloTimeoutMs,
         saveIntervalMs: options.saveIntervalMs || DEFAULTS.saveIntervalMs,
+        pvp: parseSwitch(pick(options.pvp, env.PVP, true), true),               // players can hit each other
+        testKit: parseSwitch(pick(options.testKit, env.TEST_KIT, false), false), // the @)!@ test kit works here
         log: typeof options.log === 'function' ? options.log : () => {}
     };
     if (!Number.isInteger(config.port) || config.port < 0 || config.port > 65535) throw new Error(`Bad PORT: ${config.port}`);
@@ -667,7 +765,10 @@ function startServer(options = {}) {
             x: 0, y: 0, z: 0, yaw: 0, pitch: 0, held: 0, armor: [null, null, null, null],
             lastMoveSent: 0, moveTimer: null,
             edits: createBucket(EDITS_PER_SECOND),
-            chestUpdates: createBucket(CHESTS_PER_SECOND)
+            chestUpdates: createBucket(CHESTS_PER_SECOND),
+            mobMessages: createBucket(MOB_MESSAGES_PER_SECOND),
+            hits: createBucket(HITS_PER_SECOND),
+            arrows: createBucket(ARROWS_PER_SECOND)
         };
         const start = parseMoveState(msg);   // optional starting position in hello
         if (start) Object.assign(player, start);
@@ -680,7 +781,8 @@ function startServer(options = {}) {
             t: 'welcome', protocol: PROTOCOL, id: player.id, name: player.name, seed: world.seed,
             edits: Array.from(world.edits.values()),
             chests: Object.fromEntries(world.chests),
-            players: others
+            players: others,
+            pvp: config.pvp, testKit: config.testKit
         });
         broadcast({ t: 'join', ...publicState(player) }, player);
         log(`${player.name} joined (${players.size} online).`);
@@ -732,6 +834,32 @@ function startServer(options = {}) {
         broadcast({ t: 'chest', id: player.id, x, y, z, slots }, player);
     }
 
+    function sendToPlayer(id, obj) {
+        const target = players.get(id);
+        if (target) sendTo(target.client, obj);
+    }
+    function handleMobs(player, msg) {
+        if (!takeToken(player.mobMessages)) return;
+        const clean = sanitizeMobsMessage(msg);
+        if (clean) broadcast({ t: 'mobs', o: player.id, ...clean }, player);
+    }
+    function handleMobHit(player, msg) {
+        const hit = sanitizeMobHit(msg);
+        if (!hit || hit.to === player.id || !takeToken(player.hits)) return;
+        sendToPlayer(hit.to, { t: 'mobhit', from: player.id, i: hit.i, d: hit.d, x: hit.x, z: hit.z, mg: hit.mg, kb: hit.kb });
+    }
+    function handleHit(player, msg) {
+        const hit = sanitizeHit(msg);
+        if (!hit || hit.to === player.id) return;
+        if (hit.src === 'player' && !config.pvp) return;
+        if (!takeToken(player.hits)) return;
+        sendToPlayer(hit.to, { t: 'hit', from: player.id, d: hit.d, src: hit.src, x: hit.x, z: hit.z, mg: hit.mg });
+    }
+    function handleArrow(player, msg) {
+        const arrow = sanitizeArrow(msg);
+        if (arrow && takeToken(player.arrows)) broadcast({ t: 'arrow', from: player.id, ...arrow }, player);
+    }
+
     function handleText(client, text) {
         if (shuttingDown) return;
         let msg;
@@ -746,6 +874,10 @@ function startServer(options = {}) {
             case 'move': return handleMove(player, msg);
             case 'edit': return handleEdit(player, msg);
             case 'chest': return handleChest(player, msg);
+            case 'mobs': return handleMobs(player, msg);
+            case 'mobhit': return handleMobHit(player, msg);
+            case 'hit': return handleHit(player, msg);
+            case 'arrow': return handleArrow(player, msg);
             default: return;   // unknown types (and a second hello) are ignored; no chat yet
         }
     }
@@ -884,6 +1016,8 @@ function startServer(options = {}) {
                 port: address.port,
                 host: config.host,
                 dataDir: config.dataDir,
+                pvp: config.pvp,
+                testKit: config.testKit,
                 close,
                 save: () => { dirty = true; return saveNow(); },
                 stats: () => ({ players: players.size, connections: clients.size, edits: world.edits.size, chests: world.chests.size })
@@ -899,6 +1033,12 @@ module.exports = {
     makeUniqueName,
     parseMoveState,
     sanitizeSlots,
+    sanitizeMob,
+    sanitizeMobsMessage,
+    sanitizeHit,
+    sanitizeMobHit,
+    sanitizeArrow,
+    parseSwitch,
     findNewestGameHtml,
     prepareGamePage,
     compareVersions
@@ -911,6 +1051,7 @@ if (require.main === module) {
         const s = handle.stats();
         log(`The Under Realm server is running: http://${shown}:${handle.port} (game) and ws://${shown}:${handle.port}/ws`);
         log(`World data: ${handle.dataDir} (${s.edits} changed blocks, ${s.chests} chests). Press Ctrl+C to stop.`);
+        log(`PvP is ${handle.pvp ? 'on' : 'off'} (PVP). The @)!@ test kit is ${handle.testKit ? 'on' : 'off'} (TEST_KIT).`);
         let stopping = false;
         const stop = signal => {
             if (stopping) return;
